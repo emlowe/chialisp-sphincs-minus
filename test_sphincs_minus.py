@@ -48,6 +48,12 @@ def int_atom(value):
     return value.to_bytes((value.bit_length() + 8) // 8, 'big')
 
 
+def guarded_args(cost, pk, msg, sig):
+    """Arguments for verify_guarded.clsp: (PUBLIC_KEY MESSAGE_HASH (COST . SIGNATURE))."""
+    signature = b'\xff' + atom(int_atom(cost)) + atom(sig)
+    return b'\xff' + atom(pk) + b'\xff' + atom(msg) + b'\xff' + signature + b'\x80'
+
+
 # Entering a softfork guard costs 140 on top of the guarded program's own cost.
 GUARD_COST = 140
 
@@ -175,17 +181,17 @@ class SphincsMinusTests(unittest.TestCase):
             cost = guarded_cost(program, pk, msg, sig)
             costs.add(cost)
             with self.subTest(vector=vector['name']):
-                _, result = run_chia_program(self.guarded, args(int_atom(cost), pk, msg, sig),
+                _, result = run_chia_program(self.guarded, guarded_args(cost, pk, msg, sig),
                                              11000000000, MEMPOOL_MODE)
                 self.assertEqual(result.atom, b'')
                 for wrong in (cost - 1, cost + 1, 13000000):
                     with self.assertRaises(ValueError):
-                        run_chia_program(self.guarded, args(int_atom(wrong), pk, msg, sig),
+                        run_chia_program(self.guarded, guarded_args(wrong, pk, msg, sig),
                                          11000000000, MEMPOOL_MODE)
                 # A bad signature still fails the spend inside the guard.
                 bad = sig[:-1] + bytes([sig[-1] ^ 1])
                 with self.assertRaisesRegex(ValueError, 'clvm raise'):
-                    run_chia_program(self.guarded, args(int_atom(cost), pk, msg, bad),
+                    run_chia_program(self.guarded, guarded_args(cost, pk, msg, bad),
                                      11000000000, MEMPOOL_MODE)
         self.assertGreater(len(costs), 1, 'guarded cost is expected to vary by signature')
         print('Exact guarded COST values:', sorted(costs))

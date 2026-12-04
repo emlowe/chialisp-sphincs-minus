@@ -7,9 +7,13 @@
 > Chialisp port of an Ethereum post-quantum signature verifier looks like. It
 > has had no cryptographic review, no independent testing and no real-world use.
 > The underlying SPHINCS- scheme is itself a research prototype that its author
-> marks as not for production use. Do not lock funds with it, deploy it, or
-> build on it. If you want to work in this area, start from the projects linked
-> below instead.
+> marks as not for production use. Do not lock funds with it or deploy it. If
+> you want to work in this area, start from the projects linked below.
+>
+> A draft CHIP proposes `verify_guarded.clsp` as its SPHINCS- verifier, as a
+> starting point for discussion
+> ([judeallred/chia-post-quantum-chip#1](https://github.com/judeallred/chia-post-quantum-chip/pull/1)).
+> That doesn't change anything above.
 
 ## What this is
 
@@ -25,7 +29,8 @@ The repository layout copies [chialisp-shrincs](https://github.com/bramcohen/chi
 - Verifies a C13 signature over a 32-byte message: returns `()` if valid and
   raises otherwise.
 - `verify_guarded.clsp` wraps the same verifier in a softfork guard so it can
-  run under today's Chia consensus rules, given the exact cost (see
+  run under today's Chia consensus rules. It takes the same arguments, but the
+  signature is passed as `(COST . signature)` with the exact cost (see
   [Running on Chia](#running-on-chia-keccak256-and-the-softfork-guard)).
 - Uses the same key and signature format as the Ethereum verifier, so in
   principle one signature could be checked on both chains.
@@ -36,11 +41,12 @@ The repository layout copies [chialisp-shrincs](https://github.com/bramcohen/chi
 
 - **No key generation or signing.** Those come from upstream's signers.
 - **No wallet, puzzle or coin integration.** It is a bare verifier program, not
-  a spendable puzzle, and it emits no conditions.
+  a spendable puzzle, and it emits no conditions. The draft CHIP above has
+  puzzles that call it.
 - **Not a drop-in for mainnet.** The bare `verify.clsp` needs hard fork 2
   (activation height not yet set). The guarded wrapper works under today's
-  rules but needs the spender to compute and supply an exact cost for every
-  signature. Neither has been run on any network.
+  rules but, until hard fork 2, needs the spender to compute and supply an
+  exact cost for every signature. Neither has been run on any network.
 - **No security guarantees.** Beyond the scheme's own unreviewed status, this
   port may have bugs of its own; a handful of vectors and bit-flip tests is not
   verification.
@@ -77,6 +83,10 @@ Valid signatures return `()`. Invalid signatures, incorrect lengths and pair
 inputs raise. The EVM verifier returns `false` for some well-formed rejections;
 here every rejection raises.
 
+`verify_guarded.clsp` takes `(PUBLIC_KEY MESSAGE_HASH (COST . SIGNATURE))`:
+the same arguments, with the cost that the guard declares paired with the
+signature. A puzzle can call either program the same way.
+
 ## Running on Chia: keccak256 and the softfork guard
 
 The verifier needs the CLVM `keccak256` operator, which Chia enables in two
@@ -88,21 +98,21 @@ ways:
 | Outside the guard (`ENABLE_KECCAK_OPS_OUTSIDE_GUARD`) | From hard fork 2; height still a placeholder in `chia_rs` and `chia-blockchain` | `verify.clsp` |
 
 Under today's rules, the bare `verify.clsp` fails with `unimplemented operator`.
-`verify_guarded.clsp` runs it as `(softfork COST 1 VERIFIER (list PUBLIC_KEY
-MESSAGE_HASH SIGNATURE))` and takes the environment
-`(COST PUBLIC_KEY MESSAGE_HASH SIGNATURE)`. An invalid signature still raises
-inside the guard and fails the spend; the test suite checks both programs
-against the `chia_rs` consensus runner, with and without the hard fork 2 flag.
+`verify_guarded.clsp` takes `(PUBLIC_KEY MESSAGE_HASH (COST . SIGNATURE))` and
+runs `(softfork COST 1 VERIFIER (list PUBLIC_KEY MESSAGE_HASH SIGNATURE))`. An
+invalid signature still raises inside the guard and fails the spend; the test
+suite checks both programs against the `chia_rs` consensus runner, with and
+without the hard fork 2 flag.
 
 ### The exact-cost requirement
 
-The softfork operator fails with `softfork specified cost mismatch` unless
-`COST` equals the guarded program's actual cost exactly. That cost is the
-verifier's own execution cost plus 140 for entering the guard. It is
+Under today's rules, the softfork operator fails with `softfork specified cost
+mismatch` unless `COST` equals the guarded program's actual cost exactly. That
+cost is the verifier's own execution cost plus 140 for entering the guard. It is
 deterministic for a given public key, message and signature, but it is **not
 constant**: in the fixtures it ranges from 12,987,189 to 12,995,746, probably
-because integer sizes in the digest arithmetic vary with the data. A fixed
-upper bound does not work.
+because integer sizes in the digest arithmetic vary with the data. A fixed upper
+bound does not work.
 
 So a spender must dry-run the verifier and put the exact figure in the
 solution. `guarded_cost()` in `test_sphincs_minus.py` does this with
@@ -125,16 +135,20 @@ What this means in practice:
   the spend fail; it cannot make an invalid signature pass.
 - **Every signer or wallet needs a CLVM runner** to compute `COST`, as part of
   building the spend.
-- **The cost rules can change.** Hard fork 2 brings a new cost model
-  (`NEW_COST_MODEL`), so a wallet must compute `COST` under the rules in force
-  when the spend is included, and spends prepared before the fork may need
-  recomputing.
+- **Only until hard fork 2.** Hard fork 2's new cost model (`NEW_COST_MODEL`)
+  stops checking the declared cost of guards that use extension 0 or 1. Spends
+  signed before the fork stay valid after it, and the dry run is no longer
+  needed; `COST` must still be a positive number within the cost limit. This is
+  in `clvmr` 0.22 (`softfork_extension` and `cost_exempt`), and was checked
+  with `chia_rs` 0.55: under hard fork 2, `COST ± 1` is accepted and the spend
+  costs the same.
 - **Slightly larger solutions:** `COST` adds a few bytes per spend, and the
   wrapper is 46 bytes larger than the bare verifier.
 
 Making the verifier's cost constant would let `COST` be a fixed puzzle
 constant instead. That is probably achievable by normalizing the
-data-dependent integer operations, but it has not been attempted.
+data-dependent integer operations, but it has not been attempted, and it
+would only matter until hard fork 2.
 
 ## Parameters
 
@@ -213,10 +227,10 @@ manage, but the per-key budget of 2^22 signatures still applies.
 ## Build and test
 
 The verifier needs a Chialisp compiler with `*standard-cl-26*`. It was built
-and tested with the `chialisp` crate at revision `ee6b17b5`. Tests use
+and tested with `chialisp` 0.7.0. Tests use
 `run`, `opc` and `brun` from `PATH`, or the `CHIALISP_RUN`, `CHIALISP_OPC` and
 `CHIALISP_BRUN` environment variables. The optional consensus-runner test uses
-`chia_rs` (tested with 0.50.0).
+`chia_rs` (tested with 0.55.0).
 
 ```sh
 python3 -m venv .venv
@@ -267,7 +281,8 @@ Not covered: running these vectors through the Solidity contract locally
 
 ## Measured cost
 
-With chialisp `ee6b17b5` and `chia_rs` 0.50.0 (hard fork 2 flags):
+With chialisp 0.7.0 and `chia_rs` 0.55.0, running the bare verifier with
+keccak256 allowed outside the guard and today's cost model:
 
 | Item | Measured value |
 | --- | ---: |
@@ -297,10 +312,20 @@ signature bytes, 27.5–28.4 million execution and a 4,704-byte verifier, about
 1.39–1.40% of a block in total. SPHINCS- C13 is smaller and cheaper, but it
 caps a key at 2^22 signatures and depends on keccak256.
 
-These figures exclude public-key and message bytes, atom encoding, generator
-overhead and other spend costs. As with SHRINCS, a generator that shares one
-verifier copy across `N` spends pays the code cost about once. The new cost
-model in hard fork 2 (`NEW_COST_MODEL`) may change the execution figures.
+These figures use today's cost rules and exclude public-key and message bytes,
+atom encoding, generator overhead and other spend costs. Under today's rules
+every spend pays for its own copy of the verifier, even within one spend bundle.
+
+Hard fork 2 changes this. Its new cost model (`NEW_COST_MODEL`) prices
+execution differently, and it counts repeated program bytes once, so spends
+that carry the same verifier pay for its bytes only once. Measured as the
+mempool validates them with `chia_rs` 0.55, a full spend of the draft CHIP's
+standard puzzle with this verifier costs:
+
+| | Today | Hard fork 2 |
+| --- | ---: | ---: |
+| One coin | 108.2 million | 130.4 million |
+| Each further coin in the same spend bundle | 109.0 million | 70.1 million |
 
 ## Possible follow-ups
 
@@ -310,7 +335,7 @@ model in hard fork 2 (`NEW_COST_MODEL`) may change the execution figures.
   guard or `COST` parameter, but would not share signatures with the keccak EVM
   verifier.
 - **Constant cost:** normalize the data-dependent integer work so the guarded
-  `COST` can be a fixed constant.
+  `COST` can be a fixed constant. Only useful before hard fork 2.
 - **EVM cross-check:** add Foundry and verify the same vectors with
   `SPHINCs-C13Asm.sol`.
 
